@@ -1,9 +1,11 @@
 import mne
+import numpy as np
 import pandas as pd
 from attrs import define, field
 from numpy.typing import ArrayLike
 
 from almkanal import AlmKanalStep
+from almkanal.defaults import default_field, step_with_defaults
 from almkanal.info import AlmKanalInfo
 
 
@@ -20,7 +22,7 @@ class Epochs(AlmKanalStep):
 
     Parameters
     ----------
-    tmin : float, default=-0.15
+    tmin : float, default=0.
         Start of each epoch relative to the event, in seconds.
     tmax : float, default=0.5
         End of each epoch relative to the event, in seconds.
@@ -40,6 +42,10 @@ class Epochs(AlmKanalStep):
         Channels to include in the epochs.
     reject : dict | None, default=None
         Peak-to-peak amplitude rejection thresholds by channel type.
+    filter_events : bool, default=False
+        Whether to filter the event array to include only event codes specified
+        in ``event_id`` before constructing epochs. This is useful when metadata
+        contains rows only for the selected events.
     flat : dict | None, default=None
         Minimum acceptable peak-to-peak amplitudes by channel type.
     proj : bool | str, default=True
@@ -77,7 +83,7 @@ class Epochs(AlmKanalStep):
 
     The processing metadata returned by :meth:`run` is stored under
     ``'epochs_info'`` and contains the event array together with the effective epoch
-    construction, baseline, channel-selection, rejection, decimation, detrending,
+    construction, baseline, channel-selection, rejection, detrending,
     and metadata settings.
 
     ``Epochs`` can occur only once in a pipeline and is expected to run after
@@ -99,25 +105,27 @@ class Epochs(AlmKanalStep):
     )
     allow_repeated: bool = field(default=False, init=False)
 
-    tmin: float = -0.15
-    tmax: float = 0.5
-    events: None | ArrayLike = None
-    event_id: None | dict = None
-    baseline: None | tuple = None
-    preload: bool = True
-    picks: str | ArrayLike | None = None
-    reject: dict | None = None
-    flat: dict | None = None
-    proj: bool | str = True
-    reject_tmin: float | None = None
-    reject_tmax: float | None = None
-    detrend: int | None = None
-    on_missing: str = 'raise'
-    reject_by_annotation: bool = True
-    metadata: None | pd.DataFrame = None
-    event_repeated: str = 'error'
-    verbose: bool | str | int | None = None
+    tmin: float = default_field('epochs', 'tmin')
+    tmax: float = default_field('epochs', 'tmax')
+    events: None | ArrayLike = default_field('epochs', 'events')
+    event_id: None | dict = default_field('epochs', 'event_id')
+    baseline: None | tuple = default_field('epochs', 'baseline')
+    preload: bool = default_field('epochs', 'preload')
+    picks: str | ArrayLike | None = default_field('epochs', 'picks')
+    reject: dict | None = default_field('epochs', 'reject')
+    filter_events: bool = default_field('epochs', 'filter_events')
+    flat: dict | None = default_field('epochs', 'flat')
+    proj: bool | str = default_field('epochs', 'proj')
+    reject_tmin: float | None = default_field('epochs', 'reject_tmin')
+    reject_tmax: float | None = default_field('epochs', 'reject_tmax')
+    detrend: int | None = default_field('epochs', 'detrend')
+    on_missing: str = default_field('epochs', 'on_missing')
+    reject_by_annotation: bool = default_field('epochs', 'reject_by_annotation')
+    metadata: None | pd.DataFrame = default_field('epochs', 'metadata')
+    event_repeated: str = default_field('epochs', 'event_repeated')
+    verbose: bool | str | int | None = default_field('epochs', 'verbose')
 
+    @step_with_defaults
     def run(
         self,
         data: mne.io.BaseRaw,
@@ -135,6 +143,18 @@ class Epochs(AlmKanalStep):
                 )
 
             events = event_info['event_info']['events']
+
+        all_events = np.asarray(events)
+        events = all_events.copy()
+
+        if self.filter_events and self.event_id is not None:
+            selected_ids = list(self.event_id.values())
+            events = events[np.isin(events[:, 2], selected_ids)]
+
+        if self.metadata is not None and len(self.metadata) != len(events):
+            raise ValueError(
+                f'Metadata contains {len(self.metadata)} rows, ' f'but {len(events)} events were supplied to Epochs.'
+            )
 
         epochs = mne.Epochs(
             data,
@@ -161,7 +181,9 @@ class Epochs(AlmKanalStep):
         return {
             'data': epochs,
             'epochs_info': {
-                'events': events,
+                'events': all_events,
+                'selected_events': events,
+                'filter_events': self.filter_events,
                 'event_id': self.event_id,
                 'baseline': self.baseline,
                 'tmin': self.tmin,

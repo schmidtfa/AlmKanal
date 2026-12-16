@@ -9,6 +9,7 @@ from attrs import define, field
 
 from almkanal import AlmKanalStep
 from almkanal.almkanal_steps.channel_utils import run_maxwell
+from almkanal.defaults import default_field, function_defaults, step_with_defaults
 from almkanal.info import AlmKanalInfo, StepInfo
 
 
@@ -105,7 +106,10 @@ def preproc_empty_room(  # noqa: C901
 
     for step in replay_steps:
         if step.step == 'Maxwell':
-            maxwell_info = step.info['maxwell_info']
+            maxwell_info = step.info['maxwell_info'].copy()
+            maxwell_info = {
+                k: v for k, v in maxwell_info.items() if k not in ('calibration_applied', 'cross_talk_applied')
+            }
             if isinstance(data, mne.BaseEpochs):
                 raw = mne.io.RawArray(np.zeros((len(data.ch_names), 1)), info=data.info)
             else:
@@ -116,10 +120,22 @@ def preproc_empty_room(  # noqa: C901
 
         elif step.step == 'Filter':
             filter_info = step.info['filter_info'].copy()
+            filter_info = {
+                k: v
+                for k, v in filter_info.items()
+                if k
+                not in (
+                    'applied_to',
+                    'filter_order',
+                    'filter_length_seconds',
+                    'filter_length_samples',
+                )
+            }
             raw_er.filter(**filter_info)
 
         elif step.step == 'Resample':
             resample_info = step.info['resample_info'].copy()
+            resample_info = {k: v for k, v in resample_info.items() if k not in ('original_sfreq', 'applied_to')}
             raw_er.resample(**resample_info)
 
         elif step.step == 'ICA':
@@ -190,7 +206,8 @@ def process_empty_room(
     return true_rank, noise_cov
 
 
-def comp_spatial_filters(
+@function_defaults('spatial_filter')
+def comp_spatial_filters(  # noqa: C901
     data: mne.io.BaseRaw | mne.BaseEpochs,
     fwd: mne.Forward,
     pick_dict: dict | None,
@@ -254,24 +271,33 @@ def comp_spatial_filters(
     # check if multiple channel types are present after picking
     n_ch_types = len({'mag', 'grad', 'eeg'} & set(data.get_channel_types(unique=True)))
 
-    # compute a data covariance matrix
     if data_cov is None:
         if isinstance(data, mne.io.BaseRaw):
             data_cov = mne.compute_raw_covariance(data, rank=None, method='auto')
         elif isinstance(data, mne.BaseEpochs):
             data_cov = mne.compute_covariance(data, rank=None, method='auto')
 
+    data_rank = mne.compute_rank(
+        data_cov,
+        info=info,
+        rank=None,
+    )
+
+    # Determine noise covariance
+    is_ad_hoc = False
+    noise_rank = None
+
     # if you have mixed sensor types we need a noise covariance matrix
     # per default we take this from an empty room recording
     # importantly this should be preprocessed similarly to the actual data
     if noise_cov is not None:
-        true_rank = mne.compute_rank(noise_cov, info=info)
+        noise_rank = mne.compute_rank(noise_cov, info=info)
 
-    elif n_ch_types > 1 and isinstance(empty_room, str | mne.io.BaseRaw):
+    elif isinstance(empty_room, (str | mne.io.BaseRaw)):
         # assert np.logical_or(isinstance(empty_room, str), isinstance(empty_room, mne.io.Raw)), """Please
         # supply either a mne.io.raw object, a path that leads directly
         #  to an empty_room recording or a folder with a bunch of empty room recordings"""
-        true_rank, noise_cov = process_empty_room(
+        noise_rank, noise_cov = process_empty_room(
             data=data,
             info=info,
             picks=picks,
@@ -280,16 +306,27 @@ def comp_spatial_filters(
             get_nearest=nearest_empty_room,
         )
 
-    elif n_ch_types > 1 and empty_room is None:
+    elif n_ch_types > 1:
         warnings.warn("""You have multiple sensor types, but did neither specify a noise covariance
                       matrix or supply a path to an empty room file. Computing an ad-hoc covariance matrix!""")
 
         noise_cov = mne.make_ad_hoc_cov(info)
-        true_rank = mne.compute_rank(data_cov, info=info)
+        is_ad_hoc = True
 
-    elif n_ch_types == 1:
-        true_rank = mne.compute_rank(data_cov, info=info)
-        noise_cov = None
+    # Determine effective rank
+    if noise_cov is not None and not is_ad_hoc:
+        if data_rank != noise_rank:
+            raise ValueError(
+                f'Data and noise covariance ranks differ: '
+                f'data={data_rank}, noise={noise_rank}. '
+                'Check preprocessing and covariance estimation.'
+            )
+
+        # Use the rank of the covariance employed for whitening
+        true_rank = noise_rank
+    else:
+        # No whitening covariance, or synthetic ad-hoc covariance
+        true_rank = data_rank
 
     lcmv_settings = {
         'reg': lcmv_reg,
@@ -348,6 +385,8 @@ class SpatialFilter(AlmKanalStep):
         Channels to preserve separately before spatial-filter channel selection,
         for example stimulus features, ECG, EOG, or eye-tracking channels.
         Their data are stored in the returned spatial-filter metadata.
+        Feature channels added by a preceding ``StimulusEpochs`` step are
+        automatically preserved in addition to these explicitly listed channels.
     lcmv_reg : float, default=0.05
         Regularization parameter passed to the LCMV beamformer computation.
     lcmv_pick_ori : str | None, default='max-power'
@@ -368,7 +407,8 @@ class SpatialFilter(AlmKanalStep):
     The input data are returned unchanged. Computed spatial-filter information
     is stored under ``'spatial_filter_info'`` and contains the beamformer
     filters, effective LCMV settings, data covariance, noise covariance, and any
-    channels preserved through ``chans2keep``.
+    channels preserved through ``chans2keep`` or added by ``StimulusEpochs``.
+    ``SourceReconstruction`` returns these channels in its ``extra_data`` dictionary.
 
     When empty-room data are used, the pipeline's ordered processing history is
     passed to the empty-room preprocessing machinery so that relevant previous
@@ -387,17 +427,17 @@ class SpatialFilter(AlmKanalStep):
         Produce the forward solution used for spatial filtering.
     """
 
-    fwd: mne.Forward | None = None
-    pick_dict: dict | None = None
-    data_cov: None | mne.Covariance = None
-    noise_cov: None | mne.Covariance = None
-    empty_room: None | str | mne.io.BaseRaw = None
-    nearest_empty_room: bool = False
-    chans2keep: list[str] | None = None
-    lcmv_reg: float = 0.05
-    lcmv_pick_ori: str | None = 'max-power'
-    lcmv_weight_norm: str | None = 'nai'
-    lcmv_reduce_rank: bool = False
+    fwd: mne.Forward | None = default_field('spatial_filter', 'fwd')
+    pick_dict: dict | None = default_field('spatial_filter', 'pick_dict')
+    data_cov: None | mne.Covariance = default_field('spatial_filter', 'data_cov')
+    noise_cov: None | mne.Covariance = default_field('spatial_filter', 'noise_cov')
+    empty_room: None | str | mne.io.BaseRaw = default_field('spatial_filter', 'empty_room')
+    nearest_empty_room: bool = default_field('spatial_filter', 'nearest_empty_room')
+    chans2keep: list[str] | None = default_field('spatial_filter', 'chans2keep')
+    lcmv_reg: float = default_field('spatial_filter', 'lcmv_reg')
+    lcmv_pick_ori: str | None = default_field('spatial_filter', 'lcmv_pick_ori')
+    lcmv_weight_norm: str | None = default_field('spatial_filter', 'lcmv_weight_norm')
+    lcmv_reduce_rank: bool = default_field('spatial_filter', 'lcmv_reduce_rank')
 
     must_be_before: tuple = ('SourceReconstruction',)
     must_be_after: tuple = (
@@ -407,6 +447,7 @@ class SpatialFilter(AlmKanalStep):
     )
     allow_repeated: bool = field(default=False, init=False)
 
+    @step_with_defaults
     def run(self, data: mne.io.BaseRaw | mne.BaseEpochs, info: AlmKanalInfo) -> dict:
         pick_dict = self.pick_dict
 
@@ -417,7 +458,12 @@ class SpatialFilter(AlmKanalStep):
             raise ValueError('pick_dict must be provided for spatial filtering.')
 
         # before picking data we want to keep our extra data (e.g. envelopes, ECG, EOG or eyetracker)
-        extra_data = {ch: data.get_data(ch) for ch in self.chans2keep} if self.chans2keep is not None else None
+        stimulus_info = info.get_step_info('StimulusEpochs') or {}
+        feature_channels = stimulus_info.get('TRF_info', {}).get('feature_channels', [])
+        chans2keep = self.chans2keep
+        if feature_channels:
+            chans2keep = list(dict.fromkeys([*(chans2keep or []), *feature_channels]))
+        extra_data = {ch: data.get_data(ch) for ch in chans2keep} if chans2keep is not None else None
 
         fwd = self.fwd
 
