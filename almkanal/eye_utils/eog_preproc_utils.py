@@ -12,31 +12,10 @@ import neurokit2 as nk
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 from scipy.signal import find_peaks
-# from scipy.stats import linregress
 
-# algorithm parameters
+# internal constants
 N_EOG_CHANNELS = 2
-MIN_USABLE_SAMPLES = 2
-MIN_NR_BLINKS = 5
-MIN_ASSIGNMENT_EVENTS = 5
-
-MAX_INTERPOLATION_WINDOW_S = 2.0
 MIN_SAMPLING_RATE_HZ = 15.0
-BLINK_SEARCH_RADIUS_S = 0.05
-
-# default preprocessing settings
-DEFAULT_EOG_CHANNELS = ('EOG001', 'EOG002')
-DEFAULT_FIND_BLINKS = True
-DEFAULT_INTERPOLATE_BLINKS = True
-DEFAULT_PEAK_THRESHOLD = 2.0
-DEFAULT_BLINK_REL_HEIGHT = 0.8
-DEFAULT_CHECK_POLARITY = True
-DEFAULT_CHECK_CHANNEL_ASSIGNMENT = True
-DEFAULT_FLAT_THRESHOLD_V = 1e-8
-DEFAULT_MAX_BAD_FRACTION = 0.8
-DEFAULT_L_FREQ = 0.1
-DEFAULT_H_FREQ = 40.0
-
 
 def validate_eog_channels(
     raw: mne.io.BaseRaw,
@@ -71,8 +50,14 @@ def validate_eog_inputs(
     check_and_correct_eog_channel_assignment: bool,
     peak_threshold: float,
     blink_rel_height: float,
+    blink_width_limits: tuple[float, float],
     flat_threshold_v: float,
     max_bad_fraction: float,
+    min_usable_samples: int,
+    min_nr_blinks: int,
+    min_assignment_events: int,
+    max_interpolation_window_s: float,
+    blink_search_radius_s: float,
 ) -> None:
     """Validate the input recording and EOG preprocessing parameters.
 
@@ -91,21 +76,61 @@ def validate_eog_inputs(
     if not np.isfinite(blink_rel_height) or not 0 < blink_rel_height <= 1:
         raise ValueError('blink_rel_height must be between 0 and 1.')
 
+    try:
+        widths = np.asarray(blink_width_limits, dtype=float)
+    except (TypeError, ValueError):
+        raise ValueError(
+            'blink_width_limits must contain two finite positive values '
+            'with the minimum smaller than the maximum.'
+        ) from None
+
+    if (
+        widths.shape != (2,)
+        or not np.isfinite(widths).all()
+        or widths[0] <= 0
+        or widths[1] <= widths[0]
+    ):
+        raise ValueError(
+            'blink_width_limits must contain two finite positive values '
+            'with the minimum smaller than the maximum.'
+        )
+
     if not np.isfinite(flat_threshold_v) or flat_threshold_v <= 0:
         raise ValueError('flat_threshold_v must be positive and finite.')
 
     if not 0 <= max_bad_fraction <= 1:
         raise ValueError('max_bad_fraction must lie between 0 and 1.')
-    
+
     if not find_blinks and (
         interpolate_blinks or check_and_correct_eog_polarity or check_and_correct_eog_channel_assignment
     ):
         raise ValueError('Interpolation and automatic checks require find_blinks=True.')
-    
+
     sfreq = float(raw.info['sfreq'])
 
     if find_blinks and sfreq <= MIN_SAMPLING_RATE_HZ:
         raise ValueError('NeuroKit detection filtering requires sfreq > 15 Hz.')
+
+    for name, value in (
+        ('min_usable_samples', min_usable_samples),
+        ('min_nr_blinks', min_nr_blinks),
+        ('min_assignment_events', min_assignment_events),
+    ):
+        if not isinstance(value, (int, np.integer)) or isinstance(value, (bool, np.bool_)) or value < 1:
+            raise ValueError(f'{name} must be a positive integer.')
+
+    if (
+        not np.isfinite(max_interpolation_window_s)
+        or max_interpolation_window_s <= 0
+    ):
+        raise ValueError(
+            'max_interpolation_window_s must be positive and finite.'
+        )
+
+    if not np.isfinite(blink_search_radius_s) or blink_search_radius_s <= 0:
+        raise ValueError(
+            'blink_search_radius_s must be positive and finite.'
+        )
 
 
 def get_intervals(mask: np.ndarray) -> Iterator[tuple[int, int]]:
@@ -179,6 +204,8 @@ def find_blinks_eog(
     flat_mask: np.ndarray,
     peak_threshold: float,
     blink_rel_height: float,
+    blink_width_limits: tuple[float, float],
+    min_usable_samples: int,
 ) -> dict[str, Any]:
 
     """Detect blink peaks and determine their time intervals.
@@ -198,6 +225,9 @@ def find_blinks_eog(
         Minimum absolute z-score for peak detection.
     blink_rel_height : float
         Relative height used to determine peak widths.
+    blink_width_limits : tuple of float
+        Minimum and maximum allowed peak widths in seconds.
+        Converted to samples using the sampling frequency.
 
     Returns
     -------
@@ -218,7 +248,7 @@ def find_blinks_eog(
     # z-score the cleaned detection signal
     usable = np.isfinite(detection)
 
-    if usable.sum() < MIN_USABLE_SAMPLES:
+    if usable.sum() < min_usable_samples:
         raise ValueError('Not enough usable EOG for blink detection.')
 
     mean = detection[usable].mean()
@@ -243,8 +273,8 @@ def find_blinks_eog(
 
         segment_z = signal_z[start:stop]
 
-        min_width = 0.1 * sfreq
-        max_width = 0.4 * sfreq
+        min_width = blink_width_limits[0] * sfreq
+        max_width = blink_width_limits[1] * sfreq
 
         # positive peaks
         peaks, properties = find_peaks(
@@ -327,6 +357,10 @@ def check_channel_assignment(
     flat_mask: np.ndarray,
     peak_threshold: float,
     blink_rel_height: float,
+    blink_width_limits: tuple[float, float],
+    min_usable_samples: int,
+    min_assignment_events: int,
+    blink_search_radius_s: float,
 ) -> tuple[int, dict[str, Any]]:
 
     """Identify the vertical EOG channel based on blink amplitudes.
@@ -347,6 +381,8 @@ def check_channel_assignment(
         Minimum absolute z-score for peak detection.
     blink_rel_height : float
         Relative height used to determine peak widths.
+    blink_width_limits : tuple of float
+        Minimum and maximum allowed peak widths in seconds.
 
     Returns
     -------
@@ -358,18 +394,18 @@ def check_channel_assignment(
     ValueError
         If too few events are available or the assignment is ambiguous.
     """
-    
+
     detections = []
     candidate_peaks = []
     for signal in signals:
-        result = find_blinks_eog(signal, sfreq, flat_mask, peak_threshold, blink_rel_height)
+        result = find_blinks_eog(signal, sfreq, flat_mask, peak_threshold, blink_rel_height, blink_width_limits, min_usable_samples)
         detection = result['detection']
         detections.append(detection)
         candidate_peaks.extend(result['accepted_peaks'].tolist())
 
     events = np.unique(candidate_peaks)
     amplitudes = []
-    radius = max(1, round(BLINK_SEARCH_RADIUS_S * sfreq))
+    radius = max(1, round(blink_search_radius_s * sfreq))
 
     for peak in events:
         start = max(0, peak - radius)
@@ -379,7 +415,7 @@ def check_channel_assignment(
         if np.isfinite(first).all() and np.isfinite(second).all():
             amplitudes.append([np.ptp(first), np.ptp(second)])
 
-    if len(amplitudes) < MIN_ASSIGNMENT_EVENTS:
+    if len(amplitudes) < min_assignment_events:
         raise ValueError('Too few candidate events to infer EOG channel assignment.')
 
     amplitudes_array = np.asarray(amplitudes)
@@ -398,31 +434,6 @@ def check_channel_assignment(
         'amplitudes': amplitudes,
     }
 
-    # TODO: maybe use regression to determine vertical channel based on amplitudes?
-    # # fit regression: predict eog1 amplitudes from eog2 amplitudes
-    # regression = linregress(
-    #     amplitudes[:, 1],  # EOG2: predictor (X)
-    #     amplitudes[:, 0],  # EOG1: outcome (Y)
-    # )
-    # slope = regression.slope
-    # # determine vertical channel based on regression slope
-    # if slope < 1:
-    #     vertical_idx = 1  # EOG2
-    # elif slope > 1:
-    #     vertical_idx = 0  # EOG1
-    # else:
-    #     raise ValueError(
-    #         'EOG assignment is ambiguous. Regression slope is 1.'
-    #     )
-
-    # return vertical_idx, {
-    #     'n_events': len(amplitudes),
-    #     'regression_slope': float(slope),
-    #     'regression_intercept': float(regression.intercept),
-    #     'regression_r': float(regression.rvalue),
-    #     'amplitudes': amplitudes,
-    # }
-
 
 def process_eog_blinks(
     eog: mne.io.BaseRaw,
@@ -431,8 +442,12 @@ def process_eog_blinks(
     flat_mask: np.ndarray,
     peak_threshold: float,
     blink_rel_height: float,
+    blink_width_limits: tuple[float, float],
     check_and_correct_eog_polarity: bool,
     interpolate_blinks: bool,
+    min_usable_samples: int,
+    min_nr_blinks: int,
+    max_interpolation_window_s: float,
 ) -> tuple[dict[str, Any], dict[str, Any], np.ndarray, np.ndarray]:
 
     """Detect, correct and interpolate blinks in both EOG channels.
@@ -455,6 +470,8 @@ def process_eog_blinks(
         Minimum absolute z-score for peak detection.
     blink_rel_height : float
         Relative height used to determine peak widths.
+    blink_width_limits : tuple of float
+        Minimum and maximum allowed peak widths in seconds.
     check_and_correct_eog_polarity : bool
         Whether to correct vertical EOG polarity.
     interpolate_blinks : bool
@@ -473,14 +490,15 @@ def process_eog_blinks(
     unfilled_mask = np.zeros(eog.n_times, dtype=bool)
     if find_blinks:
         vertical = eog.get_data(picks=['vertical'])[0]
-        blinks = find_blinks_eog(vertical, sfreq, flat_mask, peak_threshold, blink_rel_height)
+        blinks = find_blinks_eog(vertical, sfreq, flat_mask, peak_threshold, blink_rel_height, blink_width_limits, min_usable_samples)
         if check_and_correct_eog_polarity:
-            polarity_info = correct_eog_polarity(eog, blinks)
+            polarity_info = correct_eog_polarity(eog, blinks, min_nr_blinks)
         if interpolate_blinks:
             interpolated_mask, unfilled_mask = interpolate_eog_blinks(
                 eog,
                 blinks['blink_mask'],
                 flat_mask,
+                max_interpolation_window_s,
             )
         else:
             unfilled_mask = blinks['blink_mask'].copy()
@@ -509,6 +527,7 @@ def process_eog_blinks(
 def correct_eog_polarity(
     eog: mne.io.BaseRaw,
     blink_info: dict[str, Any],
+    min_nr_blinks: int,
 ) -> dict[str, Any]:
 
     """Correct vertical EOG polarity so dominant blink peaks are positive.
@@ -537,7 +556,7 @@ def correct_eog_polarity(
     if dominant_polarity is None:
         raise ValueError('EOG polarity is ambiguous.')
 
-    if len(signed_z) < MIN_NR_BLINKS:
+    if len(signed_z) < min_nr_blinks:
         raise ValueError('Too few candidate blinks to infer vertical polarity.')
 
     n_positive = blink_info['n_positive_candidates']
@@ -564,6 +583,7 @@ def interpolate_eog_blinks(
     eog: mne.io.BaseRaw,
     blink_mask: np.ndarray,
     flat_mask: np.ndarray,
+    max_interpolation_window_s: float,
 ) -> tuple[np.ndarray, np.ndarray]:
 
     """Interpolate detected blink intervals in both EOG channels using PCHIP.
@@ -594,7 +614,7 @@ def interpolate_eog_blinks(
     unfilled_mask = np.zeros(eog.n_times, dtype=bool)
     for start, stop in get_intervals(blink_mask):
         if (
-            (stop - start) / sfreq > MAX_INTERPOLATION_WINDOW_S
+            (stop - start) / sfreq > max_interpolation_window_s
             or start == 0
             or stop == eog.n_times
             or flat_mask[start:stop].any()
@@ -659,27 +679,25 @@ def add_eog_annotations(
 
 def clean_eog(
     raw: mne.io.BaseRaw,
-    eog_channels: tuple[str, str] = DEFAULT_EOG_CHANNELS,
-    find_blinks: bool = DEFAULT_FIND_BLINKS,
-    interpolate_blinks: bool = DEFAULT_INTERPOLATE_BLINKS,
-    peak_threshold: float = DEFAULT_PEAK_THRESHOLD,
-    blink_rel_height: float = DEFAULT_BLINK_REL_HEIGHT,
-    check_and_correct_eog_polarity: bool = DEFAULT_CHECK_POLARITY,
-    check_and_correct_eog_channel_assignment: bool = DEFAULT_CHECK_CHANNEL_ASSIGNMENT,
-    flat_threshold_v: float = DEFAULT_FLAT_THRESHOLD_V,
-    max_bad_fraction: float = DEFAULT_MAX_BAD_FRACTION,
-    l_freq: float | None = DEFAULT_L_FREQ,
-    h_freq: float | None = DEFAULT_H_FREQ,
+    eog_channels: tuple[str, str],
+    find_blinks: bool,
+    interpolate_blinks: bool,
+    peak_threshold: float,
+    blink_rel_height: float,
+    blink_width_limits: tuple[float, float],
+    check_and_correct_eog_polarity: bool,
+    check_and_correct_eog_channel_assignment: bool,
+    flat_threshold_v: float,
+    max_bad_fraction: float,
+    l_freq: float | None,
+    h_freq: float | None,
+    min_usable_samples: int,
+    min_nr_blinks: int,
+    min_assignment_events: int,
+    max_interpolation_window_s: float,
+    blink_search_radius_s: float,
 ) -> dict:
     """Clean continuous EOG signals and return the modified Raw object.
-
-    Identifies unusable samples, assigns vertical and horizontal channels,
-    detects blinks, optionally corrects polarity and interpolates blink
-    intervals. Optional filtering can be applied to both EOG channels.
-
-    The input Raw object is modified in place. Original channel names are
-    replaced with EOG001 and EOG002, with the vertical channel first.
-    Annotations are added to mark signal-quality issues and blink intervals.
 
     Parameters
     ----------
@@ -695,6 +713,9 @@ def clean_eog(
         Minimum absolute z-score for peak detection.
     blink_rel_height : float
         Relative height used to determine peak widths.
+    blink_width_limits : tuple of float
+        Minimum and maximum allowed blink peak widths in seconds.
+        Converted to samples using the recording's sampling frequency.
     check_and_correct_eog_polarity : bool
         Whether to correct vertical EOG polarity.
     check_and_correct_eog_channel_assignment : bool
@@ -730,8 +751,14 @@ def clean_eog(
         check_and_correct_eog_channel_assignment,
         peak_threshold,
         blink_rel_height,
+        blink_width_limits,
         flat_threshold_v,
         max_bad_fraction,
+        min_usable_samples,
+        min_nr_blinks,
+        min_assignment_events,
+        max_interpolation_window_s,
+        blink_search_radius_s,
     )
     sfreq = float(raw.info['sfreq'])
     eog = raw.load_data()
@@ -751,6 +778,10 @@ def clean_eog(
             flat_mask,
             peak_threshold,
             blink_rel_height,
+            blink_width_limits,
+            min_usable_samples,
+            min_assignment_events,
+            blink_search_radius_s,
         )
     mapping = {
         eog_channels[vertical_idx]: 'vertical',
@@ -772,8 +803,12 @@ def clean_eog(
         flat_mask,
         peak_threshold,
         blink_rel_height,
+        blink_width_limits,
         check_and_correct_eog_polarity,
         interpolate_blinks,
+        min_usable_samples,
+        min_nr_blinks,
+        max_interpolation_window_s,
     )
 
     excluded_mask = flat_mask | unfilled_mask

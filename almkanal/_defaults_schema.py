@@ -86,6 +86,30 @@ class PhysioCleanerDefaults:
 
 
 @frozen
+class EOGCleanerDefaults:
+    # user-configurable EOG settings
+    eog_channels: tuple[str, str] = ('EOG001', 'EOG002')
+    find_blinks: bool = True
+    interpolate_blinks: bool = True
+    peak_threshold: float = 2.0
+    blink_rel_height: float = 0.8
+    blink_width_limits: tuple[float, float] = (0.1, 0.4)
+    check_and_correct_eog_polarity: bool = True
+    check_and_correct_eog_channel_assignment: bool = True
+    flat_threshold_v: float = 1e-8
+    max_bad_fraction: float = 0.8
+    l_freq: float | None = 0.1
+    h_freq: float | None = 40.0
+
+    # algorithm parameters
+    min_usable_samples: int = 2
+    min_nr_blinks: int = 5
+    min_assignment_events: int = 5
+    max_interpolation_window_s: float = 2.0
+    blink_search_radius_s: float = 0.05
+
+
+@frozen
 class MaxwellDefaults:
     mw_coord_frame: str = 'head'
     mw_destination: None | ArrayLike = None
@@ -279,6 +303,7 @@ SECTION_TYPES = {
     'ica': ICADefaults,
     'events': EventsDefaults,
     'physio': PhysioCleanerDefaults,
+    'eog_cleaner': EOGCleanerDefaults,
     'maxwell': MaxwellDefaults,
     'ransac': EEGRANSACDefaults,
     'rereference': ReReferenceDefaults,
