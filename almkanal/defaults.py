@@ -206,6 +206,10 @@ class Defaults:
         return deepcopy(self._sections['physio'])
 
     @property
+    def eog_cleaner(self) -> schema.EOGCleanerDefaults:
+        return deepcopy(self._sections['eog_cleaner'])
+
+    @property
     def maxwell(self) -> schema.MaxwellDefaults:
         return deepcopy(self._sections['maxwell'])
 
